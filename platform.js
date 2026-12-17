@@ -9,8 +9,8 @@ const { prisma } = require('./db')
 const KEY = 'platform.branding'
 
 const DEFAULTS = {
-  name: 'Masala Story',
-  tagline: 'A taste of India',
+  name: 'OrderNow',
+  tagline: 'Powered by Nexussoftlab',
   logoUrl: '',
   themeColor: '#ea580c',
   contactEmail: '',

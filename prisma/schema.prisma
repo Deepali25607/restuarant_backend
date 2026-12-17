@@ -27,7 +27,14 @@ model Organization {
   // the post-order "how would you like to pay" popup so they can scan & pay.
   paymentQrUrl       String    @default("")
   themeColor         String    @default("#ea580c") // chilli orange — overridden per-tenant
-  address            String    @default("")
+  address            String    @default("") // street / building / area
+  city               String    @default("")
+  state              String    @default("")
+  pincode            String    @default("") // Indian PIN: 6 digits, or empty
+  // Map position for "restaurants near me", geocoded from the address on save
+  // (or set by hand in the super-admin form). Null = not located yet.
+  latitude           Float?
+  longitude          Float?
   gstNumber          String    @default("")
   contactPhone       String    @default("")
   contactEmail       String    @default("")

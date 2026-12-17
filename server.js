@@ -36,8 +36,10 @@ const payments = require('./payments')
 const { logAudit } = require('./audit')
 const loyalty = require('./loyalty')
 const platformBranding = require('./platform')
+const { geocodeAddress, reverseCity, parseCoords } = require('./geo')
 const ai = require('./ai')
 const insights = require('./insights')
+const reports = require('./reports')
 const {
   loadPlans,
   planList,
@@ -295,11 +297,55 @@ async function uniqueOrgSlug(base) {
 const httpError = (status, message, extra = {}) =>
   Object.assign(new Error(message), { status, expose: true, ...extra })
 
+// City / state / pincode for an organization's address. Picks only the keys
+// present in `src` (so PATCHes stay partial), trims them, and rejects a
+// pincode that isn't a 6-digit Indian PIN (empty is allowed = not provided).
+const ADDRESS_PART_FIELDS = ['city', 'state', 'pincode']
+function addressParts(src = {}) {
+  const out = {}
+  for (const key of ADDRESS_PART_FIELDS) {
+    if (key in src) out[key] = String(src[key] ?? '').trim().slice(0, 80)
+  }
+  if (out.pincode) {
+    out.pincode = out.pincode.replace(/\s+/g, '')
+    if (!/^[1-9][0-9]{5}$/.test(out.pincode)) throw httpError(400, 'Pincode must be a 6-digit number')
+  }
+  return out
+}
+
+// Decides the map coordinates to store when an organization is created or
+// its address is saved. `b` is the request body, `before` the current row
+// ({} when creating). Returns {} (leave as is) or { latitude, longitude }.
+//  • Coordinates in the body that differ from the stored ones are a manual
+//    choice (typed in or "use my location") and win.
+//  • Otherwise, if the address changed — or the org has an address but was
+//    never located — look it up. Edit dialogs echo the old coordinates back,
+//    so "present in the body" alone doesn't mean "set by hand".
+const ADDRESS_GEO_FIELDS = ['address', 'city', 'state', 'pincode']
+async function coordsForSave(b, before = {}) {
+  if ('latitude' in b || 'longitude' in b) {
+    const c = parseCoords(b.latitude, b.longitude, httpError)
+    if (c.latitude !== (before.latitude ?? null) || c.longitude !== (before.longitude ?? null)) return c
+  }
+  const next = (k) => (k in b ? String(b[k] ?? '').trim() : String(before[k] || ''))
+  const parts = Object.fromEntries(ADDRESS_GEO_FIELDS.map((k) => [k, next(k)]))
+  if (parts.pincode) parts.pincode = parts.pincode.replace(/\s+/g, '')
+  const addressChanged = ADDRESS_GEO_FIELDS.some((k) => k in b && next(k) !== String(before[k] || ''))
+  const neverLocated = before.latitude == null && ADDRESS_GEO_FIELDS.some((k) => parts[k])
+  if (!addressChanged && !neverLocated) return {}
+  const hit = ADDRESS_GEO_FIELDS.some((k) => parts[k]) ? await geocodeAddress(parts) : null
+  if (hit) return { latitude: hit.latitude, longitude: hit.longitude }
+  // A changed address that can't be found: drop the old (now wrong) position.
+  return addressChanged ? { latitude: null, longitude: null } : {}
+}
+
 // Creates an organization + its first admin user + starter categories in one
 // transaction. Throws an HTTP-shaped error on validation failure. Shared by the
 // super-admin console and the public signup flow. `active=false` provisions a
 // pending org (used for paid plans awaiting payment).
 async function createOrgWithAdmin({ name, slug, admin, plan, monthlyPrice, active = true, orgExtra = {} }) {
+  const addr = addressParts(orgExtra)
+  const coords = await coordsForSave({ ...orgExtra, ...addr })
   if (!name) throw httpError(400, 'Organization name is required')
   const finalSlug = String(slug || '').toLowerCase().replace(/[^a-z0-9-]/g, '-')
   if (!finalSlug) throw httpError(400, 'A valid slug is required')
@@ -331,6 +377,10 @@ async function createOrgWithAdmin({ name, slug, admin, plan, monthlyPrice, activ
         logoUrl: String(orgExtra.logoUrl || ''),
         themeColor: String(orgExtra.themeColor || '#ea580c'),
         address: String(orgExtra.address || ''),
+        city: addr.city || '',
+        state: addr.state || '',
+        pincode: addr.pincode || '',
+        ...coords,
         gstNumber: String(orgExtra.gstNumber || ''),
         contactPhone: String(orgExtra.contactPhone || ''),
         contactEmail: String(orgExtra.contactEmail || adminEmail),
@@ -638,6 +688,53 @@ api.patch('/platform/branding', requirePerm('organizations.manage'), asyncRoute(
   res.json(next)
 }))
 
+// ── Public restaurant directory ───────────────────────────────────────
+// Powers the platform homepage: every active restaurant with its public
+// details and average customer rating. Same visibility rule as the public
+// branding endpoint below (inactive orgs are hidden). Ratings with no overall
+// score are skipped so they don't drag the average to zero.
+api.get('/restaurants', asyncRoute(async (req, res) => {
+  const [orgs, ratings] = await Promise.all([
+    prisma.organization.findMany({
+      where: { active: true },
+      select: { id: true, name: true, slug: true, address: true, city: true, state: true, pincode: true, latitude: true, longitude: true, logoUrl: true, themeColor: true },
+      orderBy: { name: 'asc' },
+    }),
+    prisma.rating.findMany({
+      where: { overall: { gt: 0 } },
+      select: { overall: true, order: { select: { organizationId: true } } },
+    }),
+  ])
+  const byOrg = new Map()
+  for (const r of ratings) {
+    const id = r.order?.organizationId
+    if (!id) continue
+    const agg = byOrg.get(id) || { sum: 0, count: 0 }
+    agg.sum += r.overall
+    agg.count += 1
+    byOrg.set(id, agg)
+  }
+  res.json(orgs.map((o) => {
+    const agg = byOrg.get(o.id)
+    return {
+      ...o,
+      rating: agg
+        ? { average: Math.round((agg.sum / agg.count) * 10) / 10, count: agg.count }
+        : { average: null, count: 0 },
+    }
+  }))
+}))
+
+// Visitor's city for the homepage location bar. Public; see reverseCity() for
+// how the position is coarsened and not retained. POST so the coordinates sit
+// in the body, not the URL, and don't end up in reverse-proxy access logs.
+api.post('/geo/city', asyncRoute(async (req, res) => {
+  const out = await reverseCity(req.body?.lat, req.body?.lng)
+  if (!out) return res.status(404).json({ message: 'City not found' })
+  res.set('Cache-Control', 'no-store')
+  res.json(out)
+}))
+
 // ── Public org branding ───────────────────────────────────────────────
 // Customer-facing — returns enough to skin the menu before login.
 api.get('/organizations/:slugOrId/branding', asyncRoute(async (req, res) => {
@@ -658,6 +755,9 @@ api.get('/organizations/:slugOrId/branding', asyncRoute(async (req, res) => {
     paymentQrUrl: org.paymentQrUrl,
     themeColor: org.themeColor,
     address: org.address,
+    city: org.city,
+    state: org.state,
+    pincode: org.pincode,
     gstNumber: org.gstNumber,
     contactPhone: org.contactPhone,
     contactEmail: org.contactEmail,
@@ -1279,6 +1379,9 @@ function orgSettingsView(org) {
     paymentQrUrl: org.paymentQrUrl,
     themeColor: org.themeColor,
     address: org.address,
+    city: org.city,
+    state: org.state,
+    pincode: org.pincode,
     gstNumber: org.gstNumber,
     contactPhone: org.contactPhone,
     contactEmail: org.contactEmail,
@@ -1313,6 +1416,8 @@ api.patch('/admin/organization', requirePerm('settings.manage'), asyncRoute(asyn
   for (const key of ORG_SETTINGS_FIELDS) {
     if (key in b) data[key] = String(b[key] ?? '')
   }
+  Object.assign(data, addressParts(b))
+  Object.assign(data, await coordsForSave({ ...b, ...data }, org))
   // Taxes: the restaurant-wide default GST rate (0 = no tax) and the label
   // printed on bills. Dishes can override the rate individually.
   if ('gstRate' in b && Number.isFinite(Number(b.gstRate))) {
@@ -2228,6 +2333,9 @@ function startOfDay(d) {
   return x
 }
 
+// Module-based tabular reports (catalog + run) live in reports.js.
+reports.register(api, { requirePerm, asyncRoute })
+
 api.get('/admin/reports/summary', requirePerm('reports.view'), asyncRoute(async (req, res) => {
   const { from, to } = req.query
   const fromDate = from ? startOfDay(from) : startOfDay(Date.now() - 6 * 86400000)
@@ -2903,9 +3011,20 @@ api.get('/super-admin/organizations', requirePerm('organizations.view'), asyncRo
   res.json(withStats)
 }))
 
+// "Find from address" in the super-admin org form: look up coordinates for an
+// address without saving anything, so the admin can review them first.
+api.post('/super-admin/geocode', requirePerm('organizations.manage'), asyncRoute(async (req, res) => {
+  const b = req.body || {}
+  const parts = { address: String(b.address || '').trim(), ...addressParts(b) }
+  if (!ADDRESS_GEO_FIELDS.some((k) => parts[k])) return res.status(400).json({ message: 'Enter an address, city or pincode first' })
+  const hit = await geocodeAddress(parts)
+  if (!hit) return res.status(404).json({ message: 'Could not find that address on the map. Try adding the pincode, or enter the coordinates.' })
+  res.json(hit)
+}))
+
 api.post('/super-admin/organizations', requirePerm('organizations.manage'), asyncRoute(async (req, res) => {
   const b = req.body || {}
-  const plan = PLANS[b.subscriptionPlan] ? b.subscriptionPlan : 'trial'
+  const plan = planExists(b.subscriptionPlan) ? b.subscriptionPlan : 'trial'
   let created, adminUser
   try {
     ({ org: created, adminUser } = await createOrgWithAdmin({
@@ -2951,6 +3070,8 @@ api.patch('/super-admin/organizations/:id', requirePerm('organizations.manage'),
   for (const key of ['name', 'logoUrl', 'themeColor', 'address', 'gstNumber', 'contactPhone', 'contactEmail', 'timezone', 'locale', 'currency', 'currencySymbol', 'taxLabel']) {
     if (key in b) data[key] = String(b[key])
   }
+  Object.assign(data, addressParts(b))
+  Object.assign(data, await coordsForSave({ ...b, ...data }, before))
   if ('gstRate' in b && Number.isFinite(Number(b.gstRate))) {
     data.gstRate = Math.max(0, Math.min(100, Number(b.gstRate)))
   }
@@ -2980,7 +3101,7 @@ api.patch('/super-admin/organizations/:id', requirePerm('organizations.manage'),
   // Changing the plan re-stamps billing dates so the new cycle starts now.
   // Trial -> paid: clears trialEndsAt, opens a fresh period. Paid -> trial:
   // clears period dates and reopens a fresh trial.
-  if ('subscriptionPlan' in b && PLANS[b.subscriptionPlan] && b.subscriptionPlan !== before.subscriptionPlan) {
+  if ('subscriptionPlan' in b && planExists(b.subscriptionPlan) && b.subscriptionPlan !== before.subscriptionPlan) {
     const plan = b.subscriptionPlan
     data.subscriptionPlan = plan
     data.subscriptionStatus = planMeta(plan).isTrial ? 'trial' : 'active'
@@ -3349,6 +3470,10 @@ app.use((err, req, res, next) => {
       resource: err.resource,
       limit: err.limit,
     })
+  }
+  // Validation errors built with httpError() carry their own status + message.
+  if (err?.status && err.expose) {
+    return res.status(err.status).json({ message: err.message, field: err.field })
   }
   console.error(err)
   res.status(500).json({ message: err?.message || 'Server error' })
