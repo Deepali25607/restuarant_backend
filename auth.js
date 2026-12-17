@@ -2,7 +2,7 @@ const bcrypt = require('bcryptjs')
 const jwt = require('jsonwebtoken')
 const { prisma } = require('./db')
 const { effectivePermissions, defaultsForRole } = require('./permissions')
-const { billingSummary, isAccessBlocked } = require('./billing')
+const { billingSummary, isAccessBlocked, effectiveChannels } = require('./billing')
 
 const JWT_SECRET = process.env.JWT_SECRET || 'masala-story-dev-secret-change-me'
 const JWT_EXPIRES = '12h'
@@ -48,10 +48,23 @@ function publicUser(u, organization = null) {
           contactEmail: organization.contactEmail,
           businessHours: safeParseHours(organization.businessHours),
           subscription: billingSummary(organization),
+          // Channels guests can actually use right now: allowed by the plan AND
+          // switched on by the restaurant. The console hides tabs for channels
+          // that are off (e.g. Rooms when room service is disabled).
+          channels: orderingChannels(organization),
         }
       : null,
     permissions: effectivePermissions(u),
     hasCustomPermissions: u.permissions != null,
+  }
+}
+
+function orderingChannels(org) {
+  const allowed = effectiveChannels(org)
+  return {
+    table: allowed.table && org.tableOrderingEnabled !== false,
+    room: allowed.room && org.roomOrderingEnabled === true,
+    takeaway: allowed.takeaway && org.takeawayOrderingEnabled === true,
   }
 }
 
