@@ -185,6 +185,12 @@ model User {
   // Admins can deactivate a staff account without deleting it — a deactivated
   // user keeps their data/history but cannot sign in until reactivated.
   active         Boolean  @default(true)
+  // Set when an admin issues a one-time temporary password: the user must
+  // choose their own before any other API call is allowed.
+  mustChangePassword Boolean @default(false)
+  // Tokens issued before this moment are rejected, so a reset or password
+  // change signs the account out everywhere else.
+  passwordChangedAt  DateTime?
   createdAt      DateTime @default(now())
 
   @@index([organizationId])
@@ -280,6 +286,10 @@ model Order {
   paymentClaimedAt  DateTime?
   subtotal          Int
   tax               Int
+  // GST removed from this bill by the cashier. `waivedTax` keeps the amount
+  // that was charged so adding it back restores exactly the same figure.
+  taxWaived         Boolean     @default(false)
+  waivedTax         Int         @default(0)
   tip               Int         @default(0)
   discount          Int         @default(0)
   total             Int
@@ -287,6 +297,11 @@ model Order {
   queuePosition     Int         @default(1)
   etaMinutes        Int         @default(8)
   loyaltyPhone      String?
+  // Guest's mobile number for reaching them about the order. Required for
+  // takeaway (no table to walk to); not collected for dine-in or rooms.
+  // Separate from loyaltyPhone so giving a contact number never enrols the
+  // guest in the rewards programme.
+  contactPhone      String?
   pointsEarned      Int         @default(0)
   pointsRedeemed    Int         @default(0)
   createdAt         DateTime    @default(now())
@@ -373,6 +388,21 @@ model Setting {
   updatedAt      DateTime @updatedAt
 
   @@unique([organizationId, key])
+  @@index([organizationId])
+}
+
+// Receipt-printer settings shared by every till in an organisation (paper
+// size, format, darkness...). Admins edit them; staff pick one per device.
+model PrinterProfile {
+  id             String   @id
+  organizationId String
+  name           String
+  settings       String   @default("{}") // JSON, validated by printerProfiles.js
+  isDefault      Boolean  @default(false)
+  sortOrder      Int      @default(0)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
   @@index([organizationId])
 }
 

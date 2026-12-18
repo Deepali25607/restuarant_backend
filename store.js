@@ -59,6 +59,29 @@ async function createOrder(payload) {
     throw err
   }
   const dishById = new Map(orderedDishes.map((d) => [d.id, d]))
+  // Never trust prices, names or quantities from the client: rebuild each line
+  // from the menu so a tampered request can't change what an order costs.
+  // Quantity must be a whole number from 1 to 99.
+  payload = {
+    ...payload,
+    items: payload.items.map((it) => {
+      const dish = dishById.get(String(it.dishId))
+      const qty = Math.floor(Number(it.qty))
+      if (!Number.isFinite(qty) || qty < 1 || qty > 99) {
+        const err = new Error('Each item quantity must be between 1 and 99')
+        err.status = 400
+        err.expose = true
+        throw err
+      }
+      return {
+        dishId: dish.id,
+        name: dish.name,
+        price: dish.price,
+        qty,
+        instructions: String(it.instructions || '').slice(0, 300),
+      }
+    }),
+  }
   const trackedBefore = orderedDishes.filter((d) => d.trackStock)
   const beforeById = new Map(trackedBefore.map((d) => [d.id, d]))
 
@@ -73,7 +96,7 @@ async function createOrder(payload) {
     config: etaConfig,
   })
 
-  const subtotal = payload.amounts?.subtotal || 0
+  const subtotal = payload.items.reduce((sum, it) => sum + it.price * it.qty, 0)
   // Authoritative tax: recompute server-side so a client can't forge a low
   // GST amount. Each item is taxed at its dish's own gstRate when one is set,
   // falling back to the organization's default rate — using the dish price
@@ -168,6 +191,7 @@ async function createOrder(payload) {
         queuePosition: activeCount + 1,
         etaMinutes,
         loyaltyPhone: loyaltyPhone || null,
+        contactPhone: payload.contactPhone || null,
         pointsRedeemed: redemption.redeemed || 0,
         items: {
           create: payload.items.map((it) => ({
@@ -297,7 +321,18 @@ async function setPaymentMethod(id, method, { organizationId } = {}) {
   return api
 }
 
-async function markPaid(id, { method, tip, amountPaid, loyaltyPhone, organizationId }) {
+function paymentError(message, code) {
+  const err = new Error(message)
+  err.status = 400
+  err.expose = true
+  err.code = code
+  return err
+}
+
+// `amountPaid` is what the cashier actually took. More than the bill (cash
+// only) means change to hand back; less needs `acceptShort`, and the gap is
+// booked as a discount so revenue reports match the money in the drawer.
+async function markPaid(id, { method, tip, amountPaid, acceptShort, loyaltyPhone, organizationId }) {
   const existing = await prisma.order.findUnique({ where: { id } })
   if (!existing) return null
   if (organizationId && existing.organizationId !== organizationId) return null
@@ -306,11 +341,31 @@ async function markPaid(id, { method, tip, amountPaid, loyaltyPhone, organizatio
     paymentPaidAt: new Date(),
   }
   if (method) data.paymentMethod = method
-  if (typeof tip === 'number' && tip > 0) {
-    data.tip = tip
-    data.total = existing.subtotal + existing.tax - (existing.discount || 0) + tip
+  const newTip = typeof tip === 'number' && tip > 0 ? Math.round(tip) : null
+  if (newTip) {
+    data.tip = newTip
+    data.total = existing.subtotal + existing.tax - (existing.discount || 0) + newTip
   }
-  if (typeof amountPaid === 'number') data.paymentAmountPaid = amountPaid
+  const alreadyPaid = existing.paymentStatus === 'paid'
+  if (amountPaid !== undefined && amountPaid !== null && amountPaid !== '' && !alreadyPaid) {
+    const received = Number(amountPaid)
+    if (!Number.isInteger(received) || received < 0 || received > 10000000) {
+      throw paymentError('Amount received must be a whole number of rupees', 'bad_amount')
+    }
+    const due = data.total ?? existing.total
+    const paidBy = data.paymentMethod || existing.paymentMethod
+    if (received > due && paidBy !== 'counter') {
+      throw paymentError('Only cash can be more than the bill. Add the extra as a tip instead.', 'overpaid_non_cash')
+    }
+    if (received < due) {
+      if (!acceptShort) {
+        throw paymentError(`Amount received is ₹${due - received} less than the bill`, 'short_payment')
+      }
+      data.discount = (existing.discount || 0) + (due - received)
+      data.total = received
+    }
+    data.paymentAmountPaid = received
+  }
   const normalizedPhone = loyaltyPhone ? loyalty.normalizePhone(loyaltyPhone) : null
   if (normalizedPhone && !existing.loyaltyPhone) {
     data.loyaltyPhone = normalizedPhone
@@ -336,6 +391,31 @@ async function markPaid(id, { method, tip, amountPaid, loyaltyPhone, organizatio
   }
   return api
 }
+
+// Remove GST from an unpaid bill, or add the removed amount back.
+async function setOrderTax(id, { include, organizationId }) {
+  const existing = await prisma.order.findUnique({ where: { id } })
+  if (!existing) return null
+  if (organizationId && existing.organizationId !== organizationId) return null
+  if (existing.paymentStatus === 'paid') {
+    throw paymentError('This bill is already paid, so its GST can no longer be changed', 'already_paid')
+  }
+  if (include === !existing.taxWaived) return { order: toApiOrder(await getFull(id)), changed: 0 }
+  if (!include && existing.tax <= 0) throw paymentError('This bill has no GST to remove', 'no_tax')
+  const tax = include ? existing.waivedTax : 0
+  const data = {
+    tax,
+    taxWaived: !include,
+    waivedTax: include ? 0 : existing.tax,
+    total: Math.max(0, existing.subtotal + tax - (existing.discount || 0) + (existing.tip || 0)),
+  }
+  await prisma.order.update({ where: { id }, data })
+  const api = toApiOrder(await getFull(id))
+  realtime.emitOrderUpdate(api)
+  return { order: api, changed: include ? existing.waivedTax : existing.tax }
+}
+
+const getFull = (id) => prisma.order.findUnique({ where: { id }, include: { items: true, rating: true } })
 
 async function saveRating(orderId, { food, service, overall, comments, organizationId }) {
   const order = await prisma.order.findUnique({ where: { id: orderId } })
@@ -432,6 +512,7 @@ async function resumePendingOrders() {
 module.exports = {
   STATUS_FLOW,
   createOrder,
+  setOrderTax,
   getOrder,
   listOrders,
   setOrderStatus,

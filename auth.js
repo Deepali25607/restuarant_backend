@@ -28,6 +28,7 @@ function publicUser(u, organization = null) {
     email: u.email,
     role: u.role,
     active: u.active !== false,
+    mustChangePassword: Boolean(u.mustChangePassword),
     organizationId: u.organizationId || null,
     organization: organization
       ? {

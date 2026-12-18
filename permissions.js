@@ -153,6 +153,10 @@ function requirePerm(...needed) {
 
     const user = await prisma.user.findUnique({ where: { id: payload.sub } })
     if (!user) return res.status(401).json({ message: 'Account no longer exists' })
+    // A password reset or change revokes every session started before it.
+    if (user.passwordChangedAt && payload.iat < Math.floor(user.passwordChangedAt.getTime() / 1000)) {
+      return res.status(401).json({ message: 'Your password was changed. Please sign in again.', code: 'session_revoked' })
+    }
 
     // Super-admins can target any org by setting an explicit `x-target-org`
     // header. Tenant users are always pinned to their own org.
@@ -180,6 +184,12 @@ function requirePerm(...needed) {
           status: summary.status,
         })
       }
+    }
+
+    // After an admin reset, only the "any signed-in user" routes (who am I,
+    // change password) work until the user picks their own password.
+    if (user.mustChangePassword && needed.length) {
+      return res.status(403).json({ message: 'Please set a new password to continue.', code: 'password_change_required' })
     }
 
     const perms = effectivePermissions(user)

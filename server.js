@@ -1,3 +1,5 @@
+const crypto = require('crypto')
+const printerProfiles = require('./printerProfiles')
 require('dotenv').config()
 const http = require('http')
 const path = require('path')
@@ -15,6 +17,7 @@ const {
   setOrderStatus,
   setPaymentMethod,
   markPaid,
+  setOrderTax,
   markPayLater,
   saveRating,
   resumePendingOrders,
@@ -224,34 +227,45 @@ api.get('/auth/me', requirePerm(), asyncRoute(async (req, res) => {
 
 // Self-service password change — any signed-in user, gated by re-entering
 // their current password. requirePerm() (no args) just means "authenticated".
+// Straight after an admin reset the user has just signed in with the
+// temporary password, so that step is skipped and only a new one is needed.
 api.post('/auth/change-password', requirePerm(), asyncRoute(async (req, res) => {
   const { currentPassword, newPassword } = req.body || {}
-  if (!currentPassword || !newPassword) {
+  const u = await prisma.user.findUnique({ where: { id: req.user.sub } })
+  if (!u) return res.status(404).json({ message: 'Account not found' })
+  const forced = u.mustChangePassword
+  if ((!forced && !currentPassword) || !newPassword) {
     return res.status(400).json({ message: 'Current and new password are required' })
   }
   if (String(newPassword).length < 6) {
     return res.status(400).json({ message: 'New password must be at least 6 characters' })
   }
-  const u = await prisma.user.findUnique({ where: { id: req.user.sub } })
-  if (!u) return res.status(404).json({ message: 'Account not found' })
-  const ok = await bcrypt.compare(String(currentPassword), u.passwordHash)
-  if (!ok) {
+  if (String(newPassword).length > 128) {
+    return res.status(400).json({ message: 'New password must be at most 128 characters' })
+  }
+  if (!forced && !(await bcrypt.compare(String(currentPassword), u.passwordHash))) {
     return res.status(400).json({ message: 'Current password is incorrect', code: 'bad_current_password' })
   }
   if (await bcrypt.compare(String(newPassword), u.passwordHash)) {
     return res.status(400).json({ message: 'New password must be different from the current one' })
   }
-  await prisma.user.update({
+  // Back-date by a second so the token issued below (same second) stays valid
+  // while every older session is revoked.
+  const updated = await prisma.user.update({
     where: { id: u.id },
-    data: { passwordHash: bcrypt.hashSync(String(newPassword), 10) },
+    data: {
+      passwordHash: bcrypt.hashSync(String(newPassword), 10),
+      mustChangePassword: false,
+      passwordChangedAt: new Date(Math.floor(Date.now() / 1000) * 1000),
+    },
   })
   logAudit(req, {
     action: 'password_change',
     entity: 'user',
     entityId: u.id,
-    summary: `${u.name} changed their password`,
+    summary: forced ? `${u.name} set a new password after a reset` : `${u.name} changed their password`,
   })
-  res.json({ ok: true })
+  res.json({ ok: true, token: sign(updated), mustChangePassword: false })
 }))
 
 // ── Org provisioning + public self-service signup ─────────────────────
@@ -429,6 +443,8 @@ async function createOrgWithAdmin({ name, slug, admin, plan, monthlyPrice, activ
         data: { id: `${orgId}_${c.id}`, organizationId: orgId, name: c.name, emoji: c.emoji, order: c.order },
       }),
     ),
+    // 2", 3" and 4" receipt-printer profiles, 3" as the default.
+    prisma.printerProfile.createMany({ data: printerProfiles.seedRows(orgId) }),
   ])
   return { org, adminUser }
 }
@@ -939,7 +955,7 @@ api.get('/tables/:no/tab', asyncRoute(async (req, res) => {
 api.post('/orders', asyncRoute(async (req, res) => {
   const org = await resolveCustomerOrg(req, res)
   if (!org) return
-  const { tableNo, sessionId, items, payment, amounts, loyalty: loyaltyInput } = req.body || {}
+  const { tableNo, sessionId, items, payment, amounts, loyalty: loyaltyInput, contact } = req.body || {}
   const serviceType = ['room', 'takeaway'].includes(req.body?.serviceType)
     ? req.body.serviceType
     : 'table'
@@ -949,6 +965,20 @@ api.post('/orders', asyncRoute(async (req, res) => {
   // Takeaway has no physical location; table/room require a number.
   if (serviceType !== 'takeaway' && !tableNo) {
     return res.status(400).json({ message: 'tableNo is required' })
+  }
+  // Takeaway guests aren't at a table, so staff need a number to reach them
+  // (order ready, item unavailable). Indian mobile: 10 digits starting 6–9;
+  // a +91 / 0 prefix is tolerated. Other channels don't collect one.
+  let contactPhone = null
+  if (serviceType === 'takeaway') {
+    contactPhone = loyalty.normalizePhone(contact?.phone)
+    if (!contactPhone || !/^[6-9]\d{9}$/.test(contactPhone)) {
+      return res.status(400).json({
+        code: 'contact_phone_required',
+        field: 'contactPhone',
+        message: 'Please enter a valid 10-digit mobile number for your takeaway order.',
+      })
+    }
   }
 
   // Channel gate: refuse orders for a service type that the plan doesn't allow
@@ -1012,6 +1042,7 @@ api.post('/orders', asyncRoute(async (req, res) => {
       payment,
       amounts,
       loyalty: loyaltyInput,
+      contactPhone,
     })
     res.status(201).json(order)
   } catch (e) {
@@ -1359,10 +1390,99 @@ api.patch('/admin/orders/:id/status', requirePerm('orders.update'), asyncRoute(a
 // notably the payment QR image shown in the post-order checkout popup. Always
 // scoped to the caller's own org; super-admins keep the broader
 // /super-admin/organizations endpoints for cross-tenant edits.
-const ORG_SETTINGS_FIELDS = [
-  'name', 'logoUrl', 'paymentQrUrl', 'themeColor',
-  'address', 'gstNumber', 'contactPhone', 'contactEmail',
-]
+// Free-text fields a restaurant can set as-is. Profile fields with a format
+// (name, logo, colour, contact, GSTIN, locale, currency, hours) go through
+// profileFields() below instead.
+const ORG_SETTINGS_FIELDS = ['paymentQrUrl', 'address']
+
+const DAY_KEYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
+const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/
+const GSTIN = /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/
+const LOCALES = ['en', 'hi', 'bn']
+
+// Validates the company-profile fields present in `b` and returns the
+// Prisma update data for them. Throws httpError(400) naming the bad field.
+function profileFields(b) {
+  const data = {}
+  const bad = (field, message) => {
+    throw httpError(400, message, { field })
+  }
+  const text = (key) => String(b[key] ?? '').trim()
+  if ('name' in b) {
+    const name = text('name')
+    if (!name) bad('name', 'Restaurant name is required')
+    if (name.length > 80) bad('name', 'Restaurant name must be at most 80 characters')
+    data.name = name
+  }
+  if ('logoUrl' in b) {
+    const url = text('logoUrl')
+    if (url && !/^https?:\/\/\S+$/i.test(url) && !/^\/uploads\/\S+$/.test(url)) bad('logoUrl', 'Logo must be an uploaded image or a web address starting with http')
+    if (url.length > 500) bad('logoUrl', 'Logo address is too long')
+    data.logoUrl = url
+  }
+  if ('themeColor' in b) {
+    const c = text('themeColor')
+    if (!/^#[0-9a-f]{6}$/i.test(c)) bad('themeColor', 'Theme colour must be a hex colour like #ea580c')
+    data.themeColor = c.toLowerCase()
+  }
+  if ('contactPhone' in b) {
+    const p = text('contactPhone')
+    if (p && (!/^[+\d\s()-]{7,20}$/.test(p) || p.replace(/\D/g, '').length < 7)) bad('contactPhone', 'Enter a valid contact phone number')
+    data.contactPhone = p
+  }
+  if ('contactEmail' in b) {
+    const e = text('contactEmail')
+    if (e && (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) || e.length > 120)) bad('contactEmail', 'Enter a valid email address')
+    data.contactEmail = e
+  }
+  if ('gstNumber' in b) {
+    const g = text('gstNumber').toUpperCase().replace(/\s+/g, '')
+    if (g && !GSTIN.test(g)) bad('gstNumber', 'GSTIN must be 15 characters, like 29AAACM1234A1ZN')
+    data.gstNumber = g
+  }
+  if ('timezone' in b) {
+    const tz = text('timezone')
+    try {
+      new Intl.DateTimeFormat('en', { timeZone: tz })
+    } catch {
+      bad('timezone', 'Pick a valid timezone, e.g. Asia/Kolkata')
+    }
+    if (!tz) bad('timezone', 'Pick a valid timezone, e.g. Asia/Kolkata')
+    data.timezone = tz
+  }
+  if ('locale' in b) {
+    if (!LOCALES.includes(b.locale)) bad('locale', 'Language must be English, Hindi or Bengali')
+    data.locale = b.locale
+  }
+  if ('currency' in b) {
+    const c = text('currency').toUpperCase()
+    if (!/^[A-Z]{3}$/.test(c)) bad('currency', 'Currency must be a 3-letter code like INR')
+    data.currency = c
+  }
+  if ('currencySymbol' in b) {
+    const sym = text('currencySymbol')
+    if (!sym || sym.length > 4) bad('currencySymbol', 'Currency symbol must be 1 to 4 characters')
+    data.currencySymbol = sym
+  }
+  if ('businessHours' in b) {
+    const rows = Array.isArray(b.businessHours) ? b.businessHours : null
+    if (!rows || rows.length > 7) bad('businessHours', 'Business hours are not in the expected format')
+    const seen = new Set()
+    data.businessHours = JSON.stringify(
+      rows.map((r) => {
+        const day = String(r?.day || '')
+        if (!DAY_KEYS.includes(day) || seen.has(day)) bad('businessHours', 'Business hours are not in the expected format')
+        seen.add(day)
+        if (r.closed) return { day, open: '', close: '', closed: true }
+        const open = String(r.open || '')
+        const close = String(r.close || '')
+        if (!HHMM.test(open) || !HHMM.test(close)) bad('businessHours', `Set both opening and closing time for ${day[0].toUpperCase() + day.slice(1)}, or mark it closed`)
+        return { day, open, close, closed: false }
+      }),
+    )
+  }
+  return data
+}
 
 const ORG_SETTINGS_BOOL_FIELDS = ['tableOrderingEnabled', 'roomOrderingEnabled', 'takeawayOrderingEnabled']
 // Payment-method toggles — plain tenant preferences (no plan gating).
@@ -1387,6 +1507,15 @@ function orgSettingsView(org) {
     contactEmail: org.contactEmail,
     gstRate: org.gstRate,
     taxLabel: org.taxLabel,
+    latitude: org.latitude,
+    longitude: org.longitude,
+    timezone: org.timezone,
+    locale: org.locale,
+    currency: org.currency,
+    currencySymbol: org.currencySymbol,
+    businessHours: safeParseHours(org.businessHours),
+    // Read-only for the tenant; shown on the profile page for reference.
+    subscriptionPlan: org.subscriptionPlan,
     tableOrderingEnabled: org.tableOrderingEnabled,
     roomOrderingEnabled: org.roomOrderingEnabled,
     takeawayOrderingEnabled: org.takeawayOrderingEnabled,
@@ -1416,6 +1545,7 @@ api.patch('/admin/organization', requirePerm('settings.manage'), asyncRoute(asyn
   for (const key of ORG_SETTINGS_FIELDS) {
     if (key in b) data[key] = String(b[key] ?? '')
   }
+  Object.assign(data, profileFields(b))
   Object.assign(data, addressParts(b))
   Object.assign(data, await coordsForSave({ ...b, ...data }, org))
   // Taxes: the restaurant-wide default GST rate (0 = no tax) and the label
@@ -1449,7 +1579,7 @@ api.patch('/admin/organization', requirePerm('settings.manage'), asyncRoute(asyn
     action: 'update',
     entity: 'organization',
     entityId: updated.id,
-    summary: 'Restaurant settings updated',
+    summary: 'name' in data && data.name !== org.name ? `Restaurant renamed "${org.name}" → "${data.name}"` : 'Restaurant settings updated',
     metadata: { fields: Object.keys(data) },
   })
   res.json(orgSettingsView(updated))
@@ -1757,15 +1887,43 @@ api.get('/admin/billing/tables', requirePerm('billing.collect'), asyncRoute(asyn
   res.json(Array.from(grouped.values()))
 }))
 
+// Make GST optional per bill: remove it from an unpaid bill or add it back.
+api.post('/admin/orders/:id/tax', requirePerm('billing.collect'), asyncRoute(async (req, res) => {
+  const include = req.body?.include
+  if (typeof include !== 'boolean') throw httpError(400, 'Say whether to include GST (true or false)')
+  const result = await setOrderTax(req.params.id, { include, organizationId: req.user.orgId })
+  if (!result) return res.status(404).json({ message: 'Order not found' })
+  const { order, changed } = result
+  if (changed) {
+    logAudit(req, {
+      action: include ? 'tax_added' : 'tax_removed',
+      entity: 'order',
+      entityId: order.id,
+      summary: `${include ? 'Added' : 'Removed'} GST ₹${changed} ${include ? 'to' : 'from'} bill #${order.orderNumber ?? order.id.slice(-6)} · total now ₹${order.amounts.total}`,
+      metadata: { include, tax: changed, total: order.amounts.total },
+    })
+  }
+  res.json(order)
+}))
+
 api.post('/admin/orders/:id/pay', requirePerm('billing.collect'), asyncRoute(async (req, res) => {
+  const prev = await prisma.order.findFirst({ where: { id: req.params.id, organizationId: req.user.orgId }, select: { discount: true } })
   const order = await markPaid(req.params.id, { ...(req.body || {}), organizationId: req.user.orgId })
+  const shortBy = prev ? (order?.amounts.discount || 0) - (prev.discount || 0) : 0
   if (!order) return res.status(404).json({ message: 'Order not found' })
   logAudit(req, {
     action: 'pay',
     entity: 'order',
     entityId: order.id,
-    summary: `Paid ₹${order.amounts.total} (${order.payment.method.toUpperCase()}) · ${order.serviceType === 'room' ? 'Room' : 'T'}${order.tableNo}`,
-    metadata: { method: order.payment.method, total: order.amounts.total, tip: order.amounts.tip || 0 },
+    summary: `Paid ₹${order.amounts.total} (${order.payment.method.toUpperCase()}) · ${order.serviceType === 'room' ? 'Room' : 'T'}${order.tableNo}${shortBy ? ` · accepted ₹${shortBy} short` : ''}`,
+    metadata: {
+      method: order.payment.method,
+      total: order.amounts.total,
+      tip: order.amounts.tip || 0,
+      amountReceived: order.payment.amountPaid,
+      change: order.payment.change || undefined,
+      discount: order.amounts.discount || undefined,
+    },
   })
   res.json(order)
 }))
@@ -1974,6 +2132,101 @@ api.delete('/admin/rooms/:number', requirePerm('rooms.delete'), asyncRoute(async
   res.json(removed)
 }))
 
+// ── Printer profiles (org-wide receipt-printer settings) ───────────────
+// Every till reads these; only admins change them, because one edit changes
+// how every device in the restaurant prints.
+async function orgProfiles(orgId) {
+  let rows = await prisma.printerProfile.findMany({
+    where: { organizationId: orgId },
+    orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+  })
+  if (!rows.length) {
+    // Organisations created before profiles existed get the 2"/3"/4" set.
+    await prisma.printerProfile.createMany({ data: printerProfiles.seedRows(orgId), skipDuplicates: true })
+    rows = await prisma.printerProfile.findMany({
+      where: { organizationId: orgId },
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+    })
+  }
+  return rows.map(printerProfiles.toApi)
+}
+
+function requireOrgAdmin(req) {
+  if (!req.user.orgId) throw httpError(400, 'Choose an organisation first')
+  if (req.user.role !== 'admin' && !req.user.isSuper) {
+    throw httpError(403, 'Only an admin can change printer profiles')
+  }
+}
+
+async function findProfile(req) {
+  const row = await prisma.printerProfile.findFirst({
+    where: { id: req.params.id, organizationId: req.user.orgId },
+  })
+  if (!row) throw httpError(404, 'Printer profile not found')
+  return row
+}
+
+api.get('/admin/printer-profiles', requirePerm(), asyncRoute(async (req, res) => {
+  if (!req.user.orgId) return res.json([])
+  res.json(await orgProfiles(req.user.orgId))
+}))
+
+api.post('/admin/printer-profiles', requirePerm('settings.manage'), asyncRoute(async (req, res) => {
+  requireOrgAdmin(req)
+  const count = await prisma.printerProfile.count({ where: { organizationId: req.user.orgId } })
+  if (count >= 20) throw httpError(400, 'An organisation can have up to 20 printer profiles')
+  const b = req.body || {}
+  const name = printerProfiles.sanitizeName(b.name)
+  const settings = printerProfiles.sanitizeSettings(b.settings)
+  const row = await prisma.printerProfile.create({
+    data: {
+      id: `pp_${crypto.randomUUID()}`,
+      organizationId: req.user.orgId,
+      name,
+      settings: JSON.stringify(settings),
+      sortOrder: count,
+    },
+  })
+  logAudit(req, { action: 'create', entity: 'printer_profile', entityId: row.id, summary: `Added printer profile "${name}"` })
+  res.status(201).json(printerProfiles.toApi(row))
+}))
+
+api.patch('/admin/printer-profiles/:id', requirePerm('settings.manage'), asyncRoute(async (req, res) => {
+  requireOrgAdmin(req)
+  const row = await findProfile(req)
+  const b = req.body || {}
+  const data = {}
+  if ('name' in b) data.name = printerProfiles.sanitizeName(b.name)
+  if ('settings' in b) {
+    const current = printerProfiles.toApi(row).settings
+    data.settings = JSON.stringify(printerProfiles.sanitizeSettings(b.settings, current))
+  }
+  if (b.isDefault === true) {
+    await prisma.printerProfile.updateMany({ where: { organizationId: req.user.orgId }, data: { isDefault: false } })
+    data.isDefault = true
+  }
+  const updated = await prisma.printerProfile.update({ where: { id: row.id }, data })
+  logAudit(req, { action: 'update', entity: 'printer_profile', entityId: row.id, summary: `Updated printer profile "${updated.name}"` })
+  res.json(printerProfiles.toApi(updated))
+}))
+
+api.delete('/admin/printer-profiles/:id', requirePerm('settings.manage'), asyncRoute(async (req, res) => {
+  requireOrgAdmin(req)
+  const row = await findProfile(req)
+  const count = await prisma.printerProfile.count({ where: { organizationId: req.user.orgId } })
+  if (count <= 1) throw httpError(400, 'Keep at least one printer profile')
+  await prisma.printerProfile.delete({ where: { id: row.id } })
+  if (row.isDefault) {
+    const next = await prisma.printerProfile.findFirst({
+      where: { organizationId: req.user.orgId },
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+    })
+    if (next) await prisma.printerProfile.update({ where: { id: next.id }, data: { isDefault: true } })
+  }
+  logAudit(req, { action: 'delete', entity: 'printer_profile', entityId: row.id, summary: `Removed printer profile "${row.name}"` })
+  res.json({ ok: true })
+}))
+
 // ── Admin: Staff (tenant-scoped) ──────────────────────────────────────
 api.get('/admin/staff', requirePerm('staff.view'), asyncRoute(async (req, res) => {
   const users = await prisma.user.findMany({
@@ -2031,7 +2284,14 @@ api.patch('/admin/staff/:id', requirePerm('staff.manage'), asyncRoute(async (req
     }
     data.role = role
   }
-  if (password) data.passwordHash = bcrypt.hashSync(String(password), 10)
+  if (password) {
+    if (target.role === 'admin' && target.id !== req.user.sub && req.user.role !== 'admin' && !req.user.isSuper) {
+      return res.status(403).json({ message: 'Only an admin can change another admin\'s password' })
+    }
+    data.passwordHash = bcrypt.hashSync(String(password), 10)
+    // Revoke the person's existing sessions, as a reset does.
+    if (target.id !== req.user.sub) data.passwordChangedAt = new Date()
+  }
   // Email change (e.g. replacing an auto-generated default-staff address) —
   // must stay globally unique.
   if (email && String(email).toLowerCase() !== target.email) {
@@ -2062,6 +2322,50 @@ api.patch('/admin/staff/:id', requirePerm('staff.manage'), asyncRoute(async (req
     metadata: { changed, role: updated.role },
   })
   res.json(publicUser(updated))
+}))
+
+// One-time password reset. The server makes the temporary password (shown to
+// the admin once, never stored in plain text), signs the person out
+// everywhere and makes them pick their own at their next sign-in.
+const TEMP_PW_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789'
+function tempPassword(len = 10) {
+  let out = ''
+  for (let i = 0; i < len; i++) out += TEMP_PW_ALPHABET[crypto.randomInt(TEMP_PW_ALPHABET.length)]
+  return out
+}
+
+api.post('/admin/staff/:id/reset-password', requirePerm('staff.manage'), asyncRoute(async (req, res) => {
+  if (req.params.id === req.user.sub) {
+    return res.status(400).json({ message: 'Use Change password to update your own password' })
+  }
+  const target = await prisma.user.findFirst({
+    where: { id: req.params.id, ...orgScope(req) },
+  })
+  if (!target) return res.status(404).json({ message: 'Staff not found' })
+  // Otherwise someone granted staff.manage could take over an admin account.
+  if (target.role === 'admin' && req.user.role !== 'admin' && !req.user.isSuper) {
+    return res.status(403).json({ message: 'Only an admin can reset another admin\'s password' })
+  }
+  if (target.active === false) {
+    return res.status(400).json({ message: 'Reactivate this account before resetting its password' })
+  }
+  const temporaryPassword = tempPassword()
+  const updated = await prisma.user.update({
+    where: { id: target.id },
+    data: {
+      passwordHash: bcrypt.hashSync(temporaryPassword, 10),
+      mustChangePassword: true,
+      passwordChangedAt: new Date(),
+    },
+  })
+  logAudit(req, {
+    action: 'password_reset',
+    entity: 'staff',
+    entityId: updated.id,
+    summary: `Reset the password for ${updated.name}`,
+    metadata: { role: updated.role },
+  })
+  res.json({ user: publicUser(updated), temporaryPassword })
 }))
 
 api.delete('/admin/staff/:id', requirePerm('staff.manage'), asyncRoute(async (req, res) => {
@@ -3013,14 +3317,18 @@ api.get('/super-admin/organizations', requirePerm('organizations.view'), asyncRo
 
 // "Find from address" in the super-admin org form: look up coordinates for an
 // address without saving anything, so the admin can review them first.
-api.post('/super-admin/geocode', requirePerm('organizations.manage'), asyncRoute(async (req, res) => {
+// "Find from address" for the map location: super admins (any restaurant) and
+// a restaurant's own settings page share the same lookup.
+const geocodeHandler = asyncRoute(async (req, res) => {
   const b = req.body || {}
   const parts = { address: String(b.address || '').trim(), ...addressParts(b) }
   if (!ADDRESS_GEO_FIELDS.some((k) => parts[k])) return res.status(400).json({ message: 'Enter an address, city or pincode first' })
   const hit = await geocodeAddress(parts)
   if (!hit) return res.status(404).json({ message: 'Could not find that address on the map. Try adding the pincode, or enter the coordinates.' })
   res.json(hit)
-}))
+})
+api.post('/super-admin/geocode', requirePerm('organizations.manage'), geocodeHandler)
+api.post('/admin/organization/geocode', requirePerm('settings.manage'), geocodeHandler)
 
 api.post('/super-admin/organizations', requirePerm('organizations.manage'), asyncRoute(async (req, res) => {
   const b = req.body || {}
@@ -3473,7 +3781,7 @@ app.use((err, req, res, next) => {
   }
   // Validation errors built with httpError() carry their own status + message.
   if (err?.status && err.expose) {
-    return res.status(err.status).json({ message: err.message, field: err.field })
+    return res.status(err.status).json({ message: err.message, field: err.field, code: err.code })
   }
   console.error(err)
   res.status(500).json({ message: err?.message || 'Server error' })
